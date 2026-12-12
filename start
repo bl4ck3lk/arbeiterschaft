@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+
+fail() { printf '\n%s\n' "$1" >&2; exit 1; }
+command -v docker >/dev/null 2>&1 || fail 'Install Docker Desktop from https://www.docker.com/products/docker-desktop/, then run ./start again.'
+docker info >/dev/null 2>&1 || fail 'Start Docker Desktop (or your Docker service), then run ./start again.'
+docker compose version >/dev/null 2>&1 || fail 'Install the Docker Compose plugin, then run ./start again.'
+printf '✓ Docker is running\n'
+mkdir -p bin
+(umask 077; : > bin/start.log)
+build_failed() {
+  tail -n 30 bin/start.log >&2
+  fail 'Startup failed. Details are in bin/start.log. Fix the error above, then run ./start again.'
+}
+
+if [ ! -f .env ]; then
+  case "$(uname -s)" in
+    Darwin) host_os=darwin ;;
+    Linux) host_os=linux ;;
+    *) fail './start supports macOS and Linux. On Windows, run it in WSL with Docker integration enabled.' ;;
+  esac
+  case "$(uname -m)" in
+    arm64|aarch64) host_arch=arm64 ;;
+    x86_64|amd64) host_arch=amd64 ;;
+    *) fail 'This computer architecture is not supported by ./start.' ;;
+  esac
+  printf 'Preparing this installation. The first build may take several minutes.\n'
+  docker build --target setup-export --build-arg "HOST_OS=$host_os" --build-arg "HOST_ARCH=$host_arch" --output type=local,dest=bin/setup . >>bin/start.log 2>&1 || build_failed
+  bin/setup/arbeiter setup -auto
+fi
+printf '✓ Installation settings are ready\nStarting the app…\n'
+docker compose up --build -d >>bin/start.log 2>&1 || build_failed
+printf 'Waiting for the app to be ready…\n'
+app_url=$(docker compose exec -T app /arbeiter browser-url) || fail 'The app is not ready. Run docker compose logs app to see why, then run ./start again.'
+printf '\n✓ App is running\n\nOpen: %s\n\nThe app keeps running after you close this terminal.\nTo stop it: ./stop\n' "${app_url%%#*}"
+if command -v open >/dev/null 2>&1 && open "$app_url" 2>/dev/null; then
+  :
+elif command -v xdg-open >/dev/null 2>&1 && xdg-open "$app_url" >/dev/null 2>&1; then
+  :
+else
+  printf '\nOpen this link in your browser to continue setup or sign in:\n%s\n' "$app_url"
+fi

@@ -1,0 +1,99 @@
+# MCP Toolbox for Databases configuration for arbeiterschaft.
+# Run `scripts/setup-toolbox-db.sh` first to create the least-privilege `arbeiter_ro`
+# role and write TOOLBOX_DB_PASSWORD into .env, then start with:
+#   docker compose --profile toolbox up -d toolbox
+# Register `http://toolbox:5000/mcp` in Settings -> External tools (MCP).
+
+sources:
+  arbeiter-ro:
+    kind: postgres
+    host: ${POSTGRES_HOST:db}
+    port: ${POSTGRES_PORT:5432}
+    database: ${POSTGRES_DB:arbeiter}
+    user: ${TOOLBOX_DB_USER:arbeiter_ro}
+    password: ${TOOLBOX_DB_PASSWORD}
+
+  # Uncomment to expose an external PostgreSQL database alongside or instead of arbeiter-ro.
+  # Set EXTERNAL_DB_HOST, EXTERNAL_DB_PORT, EXTERNAL_DB_NAME, EXTERNAL_DB_USER, EXTERNAL_DB_PASSWORD in .env.
+  # external-pg:
+  #   kind: postgres
+  #   host: ${EXTERNAL_DB_HOST}
+  #   port: ${EXTERNAL_DB_PORT:5432}
+  #   database: ${EXTERNAL_DB_NAME}
+  #   user: ${EXTERNAL_DB_USER}
+  #   password: ${EXTERNAL_DB_PASSWORD}
+
+tools:
+  list-recent-tasks:
+    kind: postgres-sql
+    source: arbeiter-ro
+    description: List recent tasks with status, model profile, budget limits, and timestamps.
+    parameters:
+      - name: limit
+        type: integer
+        description: Maximum number of tasks to return (1 to 50).
+    statement: |
+      SELECT id, title, status, model_profile, token_limit, turn_limit, created_at, updated_at
+      FROM tasks
+      ORDER BY created_at DESC
+      LIMIT LEAST(GREATEST($1::int, 1), 50);
+
+  task-token-summary:
+    kind: postgres-sql
+    source: arbeiter-ro
+    description: Summarize per-agent run counts, attempt counts, and token usage for a task ID.
+    parameters:
+      - name: task_id
+        type: string
+        description: The task ID to inspect.
+    statement: |
+      SELECT r.agent,
+             COUNT(DISTINCT r.id) AS runs,
+             COUNT(a.id) AS attempts,
+             COALESCE(SUM(a.input_tokens), 0) AS input_tokens,
+             COALESCE(SUM(a.output_tokens), 0) AS output_tokens,
+             COALESCE((
+               SELECT SUM(res.spent_tokens)
+               FROM reservations res
+               WHERE res.task_id = $1 AND res.status = 'settled'
+             ), 0) AS task_settled_tokens
+      FROM runs r
+      LEFT JOIN attempts a ON a.run_id = r.id
+      WHERE r.task_id = $1
+      GROUP BY r.agent
+      ORDER BY r.agent;
+
+  recent-tool-calls:
+    kind: postgres-sql
+    source: arbeiter-ro
+    description: List recent tool invocations with policy decisions and outcomes.
+    parameters:
+      - name: limit
+        type: integer
+        description: Maximum number of tool calls to return (1 to 50).
+    statement: |
+      SELECT id, task_id, tool, decision, decision_source, status, created_at, finished_at
+      FROM tool_invocations
+      ORDER BY id DESC
+      LIMIT LEAST(GREATEST($1::int, 1), 50);
+
+  recent-network-egress:
+    kind: postgres-sql
+    source: arbeiter-ro
+    description: List recent outbound web_search and web_fetch requests from the egress log.
+    parameters:
+      - name: limit
+        type: integer
+        description: Maximum number of egress entries to return (1 to 50).
+    statement: |
+      SELECT id, task_id, tool, method, host, url, outcome, status, duration_ms, created_at
+      FROM egress_log
+      ORDER BY id DESC
+      LIMIT LEAST(GREATEST($1::int, 1), 50);
+
+toolsets:
+  arbeiter-readonly:
+    - list-recent-tasks
+    - task-token-summary
+    - recent-tool-calls
+    - recent-network-egress

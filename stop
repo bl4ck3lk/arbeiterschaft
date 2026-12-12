@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [ ! -f .env ]; then
+  printf 'This copy has not been set up. Run ./start first.\n'
+  exit 0
+fi
+if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+  printf 'Docker is not available. Start Docker, then run ./stop again.\n' >&2
+  exit 1
+fi
+docker compose stop
+printf '✓ App stopped. Your settings and data are saved.\nTo start it again: ./start\n'

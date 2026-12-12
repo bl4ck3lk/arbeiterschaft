@@ -1,0 +1,62 @@
+# Run `arbeiter setup` first. It writes the .env file this file reads.
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: arbeiter
+      POSTGRES_DB: arbeiter
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run arbeiter setup}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arbeiter"]
+      interval: 3s
+      retries: 20
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      APP_ID: ${APP_ID:?run arbeiter setup}
+      APP_PROVIDER_KEY_ENVS: ${APP_PROVIDER_KEY_ENVS:-OPENROUTER_API_KEY}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      APP_PUBLIC_ORIGIN: ${APP_PUBLIC_ORIGIN:?run arbeiter setup}
+      APP_COOKIE_NAME: ${APP_COOKIE_NAME}
+      APP_ENABLE_SCRIPTED: ${APP_ENABLE_SCRIPTED:-}  # fixture builds only
+      APP_LISTEN: 0.0.0.0:8080 # inside the container; the host port is bound to 127.0.0.1 below
+      DATABASE_URL: postgres://arbeiter:${POSTGRES_PASSWORD}@db:5432/arbeiter
+    ports:
+      - "127.0.0.1:${APP_PORT:?run arbeiter setup}:8080"
+    volumes:
+      - data:/data
+      - key:/key
+      - ${APP_IMPORT_DIR:?run arbeiter setup}:/import:ro
+
+  toolbox:
+    image: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:latest
+    profiles: ["toolbox"]
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    command: ["--config", "/config/tools.yaml", "--address", "0.0.0.0", "--port", "5000"]
+    environment:
+      POSTGRES_HOST: ${TOOLBOX_POSTGRES_HOST:-db}
+      POSTGRES_PORT: ${TOOLBOX_POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${TOOLBOX_POSTGRES_DB:-arbeiter}
+      TOOLBOX_DB_USER: ${TOOLBOX_DB_USER:-arbeiter_ro}
+      TOOLBOX_DB_PASSWORD: ${TOOLBOX_DB_PASSWORD:-}
+      EXTERNAL_DB_HOST: ${EXTERNAL_DB_HOST:-}
+      EXTERNAL_DB_PORT: ${EXTERNAL_DB_PORT:-5432}
+      EXTERNAL_DB_NAME: ${EXTERNAL_DB_NAME:-}
+      EXTERNAL_DB_USER: ${EXTERNAL_DB_USER:-}
+      EXTERNAL_DB_PASSWORD: ${EXTERNAL_DB_PASSWORD:-}
+    volumes:
+      - ./toolbox/tools.yaml:/config/tools.yaml:ro
+
+volumes:
+  pgdata: { name: "${PG_VOLUME}" }
+  data: { name: "${DATA_VOLUME}" }
+  key: { name: "${KEY_VOLUME}" }

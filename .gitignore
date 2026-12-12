@@ -1,0 +1,13 @@
+.env
+/bin/
+/web/node_modules/
+/web/.next/
+/web/out/
+/internal/ui/dist/*
+!/internal/ui/dist/.gitkeep
+*.tsbuildinfo
+/definitions/
+/.playwright-mcp/
+/.worktrees/
+/.impeccable/
+.DS_Store

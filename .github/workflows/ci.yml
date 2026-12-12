@@ -1,0 +1,51 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_PASSWORD: t }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 3s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://postgres:t@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go vet ./...
+      - run: go test -count=1 -p 1 ./...
+  web:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: web } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm, cache-dependency-path: web/package-lock.json }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t arbeiter-ci .
+      - name: Build and run the Linux setup helper
+        run: |
+          docker build --target setup-export --build-arg HOST_OS=linux --build-arg HOST_ARCH=amd64 --output type=local,dest=bin/setup .
+          install_dir=$(mktemp -d)
+          cd "$install_dir"
+          "$GITHUB_WORKSPACE/bin/setup/arbeiter" setup -auto -registry "$install_dir/installations.json"
+          test -s .env
+      - name: Validate compose.yaml with a stub .env
+        run: |
+          printf '%s\n' COMPOSE_PROJECT_NAME=arbeiter-ci APP_ID=ci APP_PORT=38999 \
+            APP_PUBLIC_ORIGIN=http://ci.localhost:38999 APP_COOKIE_NAME=arb_ci_session APP_IMPORT_DIR=./definitions/ci \
+            PG_VOLUME=arbeiter-ci-pgdata DATA_VOLUME=arbeiter-ci-data KEY_VOLUME=arbeiter-ci-key POSTGRES_PASSWORD=ci > .env
+          docker compose config --quiet

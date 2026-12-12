@@ -1,0 +1,11 @@
+.git
+.env
+.worktrees
+bin
+web/node_modules
+web/.next
+web/out
+internal/ui/dist/*
+!internal/ui/dist/.gitkeep
+definitions
+.playwright-mcp

@@ -1,0 +1,126 @@
+# Implementation plan for a reusable agent app template
+
+A developer can build, and an owner can run, two or more independent agent-driven apps at the same time on one Docker host. Each additional app follows the same setup process. The template imposes no fixed app count. Two small test apps demonstrate portability and isolation. The release record measures resource use on the test host.
+
+## What we are building
+
+A developer follows the same setup process for each new app. They start with a working Go app, a browser UI, and a default main agent. They specialize the app by defining agents, assigning reusable skills, connecting external tools, and declaring which saved-work events should start follow-up work. An owner configures a model in the browser and can create agents there as well.
+
+The owner’s path through the product is simple. Claim the installation, connect a model, start a task, and open its timeline. From that page the owner can see results, answer questions, approve actions, steer work, and recover from failures. A stable task link opens the same history from another authorized browser.
+
+## Architecture and ownership
+
+| Component | Responsibility |
+|---|---|
+| App definitions | Agent and skill definitions in Markdown, stored in PostgreSQL as immutable revisions. Each agent declares instructions, allowed tools and delegates, assigned skills, and optional model profile and result schema. A developer ships Markdown files that an import command loads. After import, the browser editor is the only way to change a definition. |
+| Runtime | Run one agent with its declared capabilities. Own delegation, triggers, limits, cancellation, waiting, and recovery. Keep domain behavior in agent instructions, skills, tools, and app-specific configuration. |
+| Task store | Persist tasks, linked runs and attempts, definition snapshots, messages, results, tool invocations, pending decisions, and usage. Record enough information to recover after process loss and explain each handoff. |
+| Connections | Adapt model endpoints that implement OpenAI Chat Completions or Anthropic Messages. Discover external tools through MCP. Keep provider keys server-side, encrypted with an installation-specific key persisted separately from app data. |
+| Delivery | Go serves the embedded browser UI, API, and live event stream. Deliver timeline updates from saved task events. Stream model output to the browser while it arrives. |
+
+Use ARTEX at commit `f427b05` as a behavioral reference for the main agent, event-triggered follow-ups, recovery, and operator controls. ARTEX is licensed under AGPL-3.0. Copy no ARTEX code; reimplement the behavior and design. Use PostgreSQL with numbered, forward-only migrations. Record each applied migration and its checksum. Fix published migrations with a new migration. Run each app as a separate Compose project with its own PostgreSQL service. Use transactions and unique constraints for worker claims, budget reservations, and event deduplication.
+
+Use Next.js App Router, React, TypeScript, Tailwind CSS, shadcn/ui with the radix-nova style, and Lucide icons. Build a static export and embed it in the Go application binary. Node runs at build time. Go serves all production requests, including direct links to task pages. Follow ARTEX’s shell, sidebar, task screens, editor layout, and model settings. Keep Tasks as the default home. The definition save and conflict behavior below belongs to the template.
+
+**Glossary.** A *developer* builds an app from the template and ships its definitions and compiled tools. An *owner* claims an installed app and operates it in the browser. An *app* is one installed Compose project. A *session* is one signed-in browser login, identified by a session cookie. A *task* is one owner request and all work it causes. A *run* is one invocation of an agent. An *attempt* records one execution or retry of that work. A *turn* is one metered model call. A *revision* is one immutable version of an agent or skill definition. A *trigger* starts a follow-up run when a configured event occurs.
+
+## Delivery milestones
+
+### 1. From a fresh install to a first answer
+
+Setup takes a unique app ID, an unused host port, and the app’s public origin: the scheme, hostname, and port that the browser uses. Derive the Compose project name, PostgreSQL data volume, runtime data volume, key volume, session cookie name, and definitions import directory from the ID. Display the resolved names and origin before startup. Reject conflicting IDs or ports when creating an installation. Preserve names across upgrades. Publish only the app port, bound to loopback by default.
+
+Ports do not isolate cookies. Apps on one hostname with different ports receive each other’s cookies, and the unique cookie name per app only prevents login collisions between them. Give each app its own hostname, including behind an HTTPS reverse proxy, so that no app receives another app’s cookies. Document local hostnames under `.localhost` and the reverse proxy configuration that preserves the public origin. Set session cookies host-only, `HttpOnly`, and `SameSite=Strict`, and add `Secure` behind HTTPS. Validate sessions with the installation’s own key. Use an SSH tunnel or HTTPS for remote access.
+
+Browsers treat apps that differ only by port or by subdomain as the same site, so `SameSite` does not stop a page in one app from sending requests to another app. Go rejects every state-changing request whose `Origin` header is missing or does not exactly match the public origin from setup. Never derive the origin from `Host` or forwarded headers. Send no CORS headers that grant another origin access to the API or the live event stream.
+
+A one-time token from the Docker host lets the owner claim the app and set a password. Go checks access before serving private HTML, API responses, or live events. Allow public access only to sign-in, claim, recovery, and their required assets. Serve the static task view from a stable URL that can load newly created task IDs on a direct visit. A short-lived, single-use reset token issued on the host revokes existing sessions on successful reset.
+
+Hash passwords with Argon2id. Generate claim tokens, reset tokens, and session IDs with at least 128 bits from a cryptographic random source, and store only their hashes. Issue a new session ID at sign-in and at password reset. Expire sessions after a fixed idle time and a fixed absolute lifetime. Limit failed sign-in attempts per account and per client address. Encrypt provider keys with AES-256-GCM, a fresh nonce per value, and associated data that binds each value to its table and column.
+
+The data backup is a PostgreSQL dump, which includes definition revisions, tasks, settings, and encrypted credentials. Keep an access-restricted backup of the installation key separate from it. Encryption protects a data-only copy. A party with both copies can decrypt provider credentials. A host restore command loads a dump and a key into fresh volumes. On startup with encrypted data and a missing or incorrect key, stop and explain how to restore the matching key. Without a key backup, the owner runs a host credential-reset command. It generates a new key, deletes every stored provider key, and keeps all other data. The owner then re-enters the provider keys. A password reset cannot recover an encryption key.
+
+V1 supports two API formats: OpenAI Chat Completions (`POST /v1/chat/completions`) and Anthropic Messages (`POST /v1/messages`). Use streamed requests in v1. Each format adapter must send tool definitions, parse streamed text and tool-call fragments into final text and complete tool calls, read reported token usage from the stream or record it as unavailable, map rate-limit, authentication, and server errors to retryable or permanent failures, and cancel a request by closing its connection. Fail a stream that stays silent longer than an idle timeout. Do not limit the total duration of a stream that keeps delivering output. Endpoint variants outside this contract are unsupported.
+
+Send streamed text to the browser as live events that are not saved. Save the complete message when the call ends. After a reload, the timeline shows saved messages, plus live text for any call still in progress. A stream that breaks or is cancelled saves no partial message. Its attempt follows the interrupted-call rule in milestone 3. Test each adapter against recorded streams, including each error class, a stream cut inside a tool call, and a stream that ends without usage. The scripted model streams its output in the same way.
+
+Build Settings around connections and profiles. A connection holds the API format, base URL, and optional key. Several named model profiles can share it. Offer discovered model IDs and manual entry. Test the exact selection with a small request that requires a tool call. Let the owner set the app default, override an agent’s profile, and rotate or remove keys. Resolve the owner override first, then the agent definition, then the app default. Surface a broken explicit assignment. Record the selected model per attempt and keep model changes explicit.
+
+Put model assignment in Settings. The profile named in an agent definition is a developer default. The agent editor shows the effective profile, its source, and a link to Settings. Clearing an override restores the declared default or, when absent, the app default. Replacing a connection key affects its next request.
+
+Ship a minimal task path in this milestone: PostgreSQL tables for tasks, runs, attempts, and timeline events, a page to create a task, and a task detail page at its stable link. At first startup, import the Markdown files in the app’s import directory, which hold at least the default main agent, as the first revisions. Milestones 3 and 4 extend these tables and pages and do not replace them.
+
+**Exit check.** Before milestone 2, create two disposable fixture apps with different agent instructions and inputs using the same runtime. Use a scripted model to run a task in each. Switch between both in one browser profile, sign out of one, and verify the other stays signed in. Test shared-localhost ports for cookie-name collisions and distinct hostnames for cookie isolation. Run the browser checks in Chrome, Firefox, and Safari, and record any browser that does not resolve the chosen hostnames. Verify anonymous direct links, API calls, and event subscriptions cannot read task data. Verify that a request sent from one app’s page cannot change the other app’s settings or start a task in it. Verify that a forged `Host` or `X-Forwarded-*` header does not change the accepted origin. Verify that a claim token and a reset token each work once, that repeated failed sign-ins are throttled, and that a provider key whose ciphertext was changed fails to decrypt. Recreate containers, test key restoration and password recovery, and verify tasks and credentials survive.
+
+Review the Tasks list and detail screen against fixture data showing an answer ready while a delegate awaits approval. Use a written checklist with screenshots: the shell and sidebar, the task list with its status filters, the task detail with the answer and the pending approval, the agent editor, and model Settings. Label the fixture build and keep it out of the production auth path. Repeat this review against live delegation and approval behavior in milestone 4.
+
+Test host-side recovery with the app service stopped on a disposable installation. Restore the original key and verify that the existing provider credential works. Separately, exercise explicit credential reset after key loss. Verify that the owner can sign in, read prior tasks, enter a replacement key, and use the provider again. Restore a dump and its key into fresh volumes on a second installation. Verify tasks, definition revisions, settings, and provider credentials.
+
+Start a task through the production browser UI using a real model configured in Settings. Verify that answer text appears in the timeline before the call ends, and that the actual provider request and recorded model match the saved profile. Recreate the containers and reopen the saved answer. Use the scripted model separately for repeatable isolation and failure checks.
+
+### 2. Make the app extensible while it is running
+
+Load agent and skill definitions from PostgreSQL at runtime. Imports and browser edits share a validator. Publish a valid revision for new runs and keep the last valid revision current on error. Pin each active run’s definitions, model choice, and tool list. The browser editor changes instructions, tools, delegates, and skills. It displays the effective model from Settings. Skills package reusable procedures and operate within each agent’s permissions.
+
+Store each revision as an immutable row with its author and time. Each definition has a current-revision pointer. A save inserts the new revision and moves the pointer in one transaction, only if the pointer still names the revision the editor opened. Otherwise reject the save, keep the browser draft, and show the latest revision so the owner can reconcile it. A rejected save changes nothing. Never update or delete a revision row.
+
+A host import command validates the Markdown files in the app’s import directory. For each file that differs from its current revision, it publishes a new revision with the import as its author. An import never discards a browser revision, which stays in history. An export command writes the current revisions to Markdown files, so a developer can carry definitions into the template or another app. Test two browser saves racing for the same definition, an import racing a browser save, and a process stop during a save.
+
+Allow the owner to register an external MCP endpoint while the app is running. Discover its tools and expose only those assigned to each agent. If a service is offline, show which tool is unavailable to both the agent and the owner. Code compiled into the app can follow its ordinary rebuild cycle.
+
+Before enabling external calls, frame tool output as untrusted data with fresh nonce-tagged delimiters. The runtime independently enforces tool permissions and approval rules before dispatch. Start with exact tool identity and allow, ask, or block decisions. Default newly assigned external tools to ask. A call that matches no rule takes its tool’s default: ask for external tools, and the default each built-in tool declares. Support literal and regular-expression conditions on named arguments. A regular-expression condition must match the whole argument value. Apply exact argument-vector prefix matching only to tools that declare a command argument vector. Block takes precedence over ask, then allow. Keep an invocation pending until the owner answers an ask rule. Record the matched rule, outcome, decision source, and actor. An approval binds to the original tool and exact arguments. Test blocked, pending, denied, and approved calls, a call that matches no rule, and an approval sent from another app’s origin, using a recording test tool.
+
+**Exit check.** From a second browser, create and run an agent. Assign one skill to two agents and edit it once. Add a previously unknown external tool without restarting. Verify the allowed agent can use it, another agent cannot, and a running agent finishes with its original definitions.
+
+### 3. Run, link, and bound multi-agent work
+
+Implement two handoffs. In direct delegation, the caller chooses an allowed agent, supplies explicit input, waits, and can use the returned result. Give the delegate only that input and its own configured context. Delegates may delegate in turn. In event-triggered work, a configured event on saved work starts an independent follow-up with a reference to the saved result. Record the origin and prevent duplicate delivery of the same trigger from creating duplicate runs. Write each trigger row in the same transaction as the saved work that causes it, keyed by an immutable event ID and trigger ID. A dispatcher reads undelivered trigger rows, so a crash cannot lose a committed event.
+
+Default to text results. Validate declared structured results before reporting success. Return delegated failures to the caller. A recovered child error stays in the timeline. Once the original answer is ready, expose it immediately and keep the task running while follow-ups are active. A failed outstanding follow-up yields **Completed with errors**.
+
+Meter tokens and turns at task and run level in PostgreSQL. All work caused by the task draws from its total, including retries and, in v1.1, side questions. Keep a wrap-up reserve inside the task budget. Before dispatch, reserve capacity for a run against the token limit and the turn limit in one transaction. Defer dispatch when the estimated cost cannot fit above the reserve. When deferred work cannot fit, mark the task **Budget exhausted** and show the owner **Raise limit** and **Cancel**. Deferred work stays queued, and a skipped follow-up is recorded with its cause. The state survives restart. Raising the limit resumes the deferred work, and cancelling ends the task. Bound output per call, reconcile reservations with provider usage, and label estimated or unknown usage. Keep unresolved reservations charged across restart. When a call ends without reported usage, because of a crash, a broken stream, or cancellation, settle its reservation at the full reserved amount and label the spend estimated. Mark that attempt **Interrupted**. A model call has no effect outside the app except its cost, so after a crash or a broken stream the runtime retries it automatically as a new linked attempt that draws from the same budget. A cancelled call is not retried. Restore recorded spend before admitting new work. Settings provides app defaults. Task creation allows overrides. Raising a limit preserves spend. Cancelling the top-level run stops the active delegation chain.
+
+Limit delegation depth and give each root task a separate finite cap on triggered runs. Follow-ups inherit the same root and cap. Deduplicate each trigger delivery and reserve a slot atomically before enqueueing. On exhaustion, record the skipped follow-up and its cause. Test a trigger cycle that emits a fresh event at each step, two delegates competing for the last capacity, and a restart with outstanding spend. Inject crashes after the saved work commits, after a trigger slot is reserved, and before the follow-up is enqueued. Inject crashes before and after a model request is sent. Restart a **Budget exhausted** task without raising its limit.
+
+**Exit check.** Exercise a three-agent chain and a triggered follow-up. Prove that a caller uses a delegate’s result, that failure returns to the caller, and that the runtime enforces the token limit, the turn limit, the delegation depth, and the triggered-run cap. Inspect which agent used which model.
+
+### 4. Give the owner control and recover interrupted work
+
+Make Tasks the home screen, with title search, status filters, and one row per task. Give each task a stable page with its input, answer, live activity, and linked runs. Ship a customizable main agent for each task conversation. The owner can nudge it to inspect, steer, or retry work. A direct Retry button remains usable when the main agent’s own connection has failed. Link each new attempt to the prior one.
+
+Persist agent questions and tool approval requests before showing them to the owner. Surface **Needs input** or a pending approval on the task and link to the exact item. Suspend only the dependent work. Route the answer back to the asking run. Bind each approval to one invocation and its exact arguments. Return denial to the agent. Changing arguments requires a new decision.
+
+After restart, restore eligible tasks when prior worker claims expire. Paused tasks stay paused, and pending questions or approvals remain actionable. Persist each tool invocation and its arguments before dispatch. Automatically repeat an interrupted invocation only when the tool declares repetition safe or enforces the original idempotency key. Otherwise record **Outcome unknown** for owner or main-agent review. Approval alone does not authorize a repeat.
+
+**Exit check.** Restart while a task is paused, waiting for an answer, waiting for approval, and awaiting a tool response. Verify each state. Inject a crash after a tool acts but before its response is saved. Verify one effect for the idempotent case and no second invocation for the unknown case.
+
+## V1.1 follow-up work
+
+- **Side questions.** Answer from a snapshot of the selected agent’s context in a separate thread. Support follow-ups and cancellation without steering the main run or executing tools from that thread.
+- **Usage.** Show totals by task, run, and turn, including delegates, triggers, and side questions. Distinguish provider-reported usage, unavailable values, and estimates of context used by messages and tools.
+- **Organization.** Support reusable task templates, categories, relationships, archiving, and restoration. Preserve the stable task link, output, and history while archived.
+- **Notifications and chat.** Send a link to pending owner decisions. Telegram supports selecting a task, conversing with its main agent, and approving or blocking one pending invocation. Allowlist chat IDs. For group commands and approval buttons, also require an allowlisted sender ID. Check authorization on each callback, reject stale decisions, and record the approver as `telegram:<user id>` in the task history. Before enabling a group, explain that every member, including future members, can see task data and approval requests sent there.
+
+**V1.1 exit check.** Start from a task template, leave the browser, receive a notification, answer from another machine, and archive and restore the result. Ask a side question and inspect its usage. Exercise an allowed Telegram approval, an unauthorized group sender, and a duplicate callback. Only the allowed first decision can release work.
+
+**Deferred beyond the scheduled releases.** Cross-task memory needs an app-defined rule that maps observable outcomes to a cue, a recommended action, and supporting evidence. Revisit extraction, shadow evaluation, and active retrieval when a real app supplies that rule.
+
+## Implementation PRs
+
+| Milestone | Deliverable per PR, in dependency order |
+|---|---|
+| 1 | 1. Compose isolation, PostgreSQL migrations and embedded UI. 2. Owner auth: claim, sessions, cookies, origin checks, throttling and password reset. 3. Streaming provider adapters and settings, minimal task path with first-startup import, installation key backup, restore and credential reset, scripted first task, two-app isolation test and fixture UI review. |
+| 2 | 4. Definition revisions in PostgreSQL, import and export commands, browser editor and stale-save conflicts. 5. External tool discovery, untrusted-output framing and enforceable approval policy with a minimal browser decision flow. |
+| 3 | 6. Durable runs, token and turn accounting, **Budget exhausted** state, interrupted model calls and restart reconciliation. 7. Delegation, saved-work triggers with transactional trigger rows and chain limits backed by that accounting. |
+| 4 | 8. Live Tasks UI, main-agent steering, questions and integrated approvals. 9. Recovery, retry behavior and v1 sign-off. |
+
+Verify the combined v1 revision against the sign-off checks below.
+
+## V1 release sign-off
+
+1. **Portability and isolation.** Reuse the milestone 1 fixture apps, now with distinct agents and tools. Run them concurrently without changing the shared runtime, database schema, or frontend. Rotate one app’s stored credential, change its model, and switch between both sessions in one browser. Verify independent settings, agent definitions, credentials, and task histories. Record each idle stack’s memory use across its containers and disk use for its data and key volumes. Report shared image size separately, with the host configuration and measurement conditions.
+2. **One real model handoff.** Start in the UI. Observe a model choose a delegate, receive its result, and incorporate it in the answer. Reopen the task from a second authenticated machine and trace the exchange. Exercise both supported API formats with a tool-call connection test.
+3. **One complete owner journey.** Create an agent in the browser, start a task, reopen its stable link from another signed-in machine, approve one pending action, and follow the result in the timeline. Repeat the milestone 1 UI review with real run events.
+4. **Repeatable failure checks.** Use a scripted model and controlled tools for permission boundaries, invalid definitions, structured-result validation, cancellation, limits, pending decisions, duplicate events, model outages, and restart recovery. Run the critical recovery checks against recreated containers and persistent storage.
+
+Each of the four checks above blocks release until its result is observed. Record the app revisions and the provider formats and models actually exercised. Deployment paths outside these checks, such as a specific reverse proxy, may stay unverified. List them alongside the release decision.
